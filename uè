@@ -1,0 +1,410 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local TS = game:GetService("TweenService")
+
+local LP = Players.LocalPlayer
+
+-- ==================== CONFIG ====================
+local AIMBOT_SPEED = 58
+local MELEE_OFFSET = 3
+local BAT_ENGAGE_RANGE = 5
+local SWING_RATE = 0.08
+local VERT_SPEED = 80
+
+-- ==================== STATE ====================
+local aimbotEnabled = false
+local aimbotConn = nil
+local lastSwing = 0
+local lockedTarget = nil
+local currentBatName = "None"
+
+-- ==================== FUNCTIONS ====================
+local function getHRP()
+    local c = LP.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum()
+    local c = LP.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function isTargetValid(char)
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local ff = char:FindFirstChildOfClass("ForceField")
+    return hum and hrp and hum.Health > 0 and not ff
+end
+
+local function getBestTarget(myHRP)
+    if lockedTarget and isTargetValid(lockedTarget) then
+        return lockedTarget:FindFirstChild("HumanoidRootPart"), lockedTarget
+    end
+    local shortest, bestHRP, bestChar = math.huge, nil, nil
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and isTargetValid(p.Character) then
+            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local d = (hrp.Position - myHRP.Position).Magnitude
+                if d < shortest then
+                    shortest = d
+                    bestHRP = hrp
+                    bestChar = p.Character
+                end
+            end
+        end
+    end
+    lockedTarget = bestChar
+    return bestHRP, bestChar
+end
+
+-- FAST BAT DETECTION (runs every frame)
+local function updateBatCounter()
+    local c = LP.Character
+    if not c then 
+        currentBatName = "None"
+        return 
+    end
+    
+    -- Check equipped tool first (fastest)
+    for _, ch in ipairs(c:GetChildren()) do
+        if ch:IsA("Tool") and (ch.Name:lower():find("bat") or ch.Name:lower():find("slap")) then
+            currentBatName = ch.Name
+            return
+        end
+    end
+    
+    -- Check backpack if nothing equipped
+    local bp = LP:FindFirstChildOfClass("Backpack")
+    if bp then
+        for _, ch in ipairs(bp:GetChildren()) do
+            if ch:IsA("Tool") and (ch.Name:lower():find("bat") or ch.Name:lower():find("slap")) then
+                currentBatName = ch.Name .. " (Backpack)"
+                return
+            end
+        end
+    end
+    
+    currentBatName = "None"
+end
+
+local function findBat()
+    local c = LP.Character
+    if not c then return nil end
+    local bp = LP:FindFirstChildOfClass("Backpack")
+    local names = {"Bat","Slap","Iron Slap","Gold Slap","Diamond Slap",
+        "Emerald Slap","Ruby Slap","Dark Matter Slap","Flame Slap",
+        "Nuclear Slap","Galaxy Slap","Glitched Slap"}
+    for _, ch in ipairs(c:GetChildren()) do
+        if ch:IsA("Tool") and ch.Name:lower():find("bat") then return ch end
+    end
+    if bp then
+        for _, ch in ipairs(bp:GetChildren()) do
+            if ch:IsA("Tool") and ch.Name:lower():find("bat") then return ch end
+        end
+    end
+    for _, name in ipairs(names) do
+        local t = c:FindFirstChild(name) or (bp and bp:FindFirstChild(name))
+        if t then return t end
+    end
+    return nil
+end
+
+local function startAimbot()
+    if aimbotConn then return end
+    local hum = getHum()
+    if hum then hum.AutoRotate = false end
+
+    aimbotConn = RunService.Heartbeat:Connect(function()
+        if not aimbotEnabled then return end
+        
+        -- Update bat counter every frame (REALLY FAST)
+        updateBatCounter()
+        
+        local myHRP = getHRP()
+        local myHum = getHum()
+        if not myHRP or not myHum then return end
+
+        -- Equip bat
+        local bat = findBat()
+        if bat and bat.Parent ~= LP.Character then
+            pcall(function() myHum:EquipTool(bat) end)
+        end
+
+        local targetHRP, targetChar = getBestTarget(myHRP)
+        if not targetHRP then
+            myHRP.AssemblyLinearVelocity = Vector3.zero
+            myHum.AutoRotate = true
+            return
+        end
+
+        myHum.AutoRotate = false
+
+        -- Velocity prediction
+        local targetVel = targetHRP.AssemblyLinearVelocity
+        local predictTime = math.clamp(targetVel.Magnitude / 150, 0.05, 0.2)
+        local predictedPos = targetHRP.Position + (targetVel * predictTime)
+
+        -- Direction vers target
+        local look = predictedPos - myHRP.Position
+        local flatLook = Vector3.new(look.X, 0, look.Z)
+
+        -- Rotation vers target
+        if flatLook.Magnitude > 0.01 then
+            local targetYaw = math.deg(math.atan2(-flatLook.X, -flatLook.Z))
+            local yawDelta = (targetYaw - myHRP.Orientation.Y + 180) % 360 - 180
+            myHRP.AssemblyAngularVelocity = Vector3.new(0, math.rad(yawDelta) * 285, 0)
+        end
+
+        -- Position de stand (devant la cible)
+        local dir = look.Magnitude > 0.01 and look.Unit or Vector3.zero
+        local standPos = predictedPos - (dir * MELEE_OFFSET)
+        local moveDir = standPos - myHRP.Position
+        local hDir = Vector3.new(moveDir.X, 0, moveDir.Z)
+        local distToStand = hDir.Magnitude
+
+        -- Vertical amélioré
+        local yDiff = predictedPos.Y - myHRP.Position.Y
+        local yVel = myHRP.AssemblyLinearVelocity.Y
+        if math.abs(yDiff) > 0.1 then
+            if math.abs(yDiff) > 10 then
+                yVel = math.sign(yDiff) * VERT_SPEED * 2
+            else
+                yVel = math.clamp(yDiff * 40 + targetVel.Y * 0.8, -VERT_SPEED, VERT_SPEED)
+            end
+        end
+        
+        if distToStand > 1 then
+            myHRP.AssemblyLinearVelocity = Vector3.new(
+                hDir.Unit.X * AIMBOT_SPEED,
+                yVel,
+                hDir.Unit.Z * AIMBOT_SPEED
+            )
+            myHum:Move(hDir.Unit, false)
+        else
+            myHRP.AssemblyLinearVelocity = Vector3.new(
+                targetVel.X, yVel, targetVel.Z
+            )
+        end
+
+        -- Auto swing (ALWAYS enabled when aimbot is on)
+        if aimbotEnabled and distToStand <= BAT_ENGAGE_RANGE then
+            local now = tick()
+            if bat and bat.Parent == LP.Character and now - lastSwing >= SWING_RATE then
+                lastSwing = now
+                pcall(function() bat:Activate() end)
+                local remote = bat:FindFirstChildWhichIsA("RemoteEvent")
+                if remote then
+                    pcall(function() remote:FireServer() end)
+                end
+            end
+        end
+    end)
+end
+
+local function stopAimbot()
+    aimbotEnabled = false
+    lockedTarget = nil
+    if aimbotConn then aimbotConn:Disconnect(); aimbotConn = nil end
+    local myHRP = getHRP()
+    local myHum = getHum()
+    if myHRP then
+        myHRP.AssemblyLinearVelocity = Vector3.zero
+        myHRP.AssemblyAngularVelocity = Vector3.zero
+    end
+    if myHum then myHum.AutoRotate = true end
+end
+
+LP.CharacterAdded:Connect(function()
+    task.wait(0.5)
+    if aimbotEnabled then
+        stopAimbot()
+        aimbotEnabled = true
+        startAimbot()
+    end
+end)
+
+-- ==================== GUI ====================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "BatAimbot"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 999
+pcall(function() ScreenGui.Parent = CoreGui end)
+if not ScreenGui.Parent then ScreenGui.Parent = LP:WaitForChild("PlayerGui") end
+
+-- Main Frame (slightly taller for bat counter)
+local Frame = Instance.new("Frame")
+Frame.Size = UDim2.new(0, 210, 0, 170)
+Frame.Position = UDim2.new(0.5, -105, 0, 60)
+Frame.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
+Frame.BorderSizePixel = 0
+Frame.Active = true
+Frame.Parent = ScreenGui
+Instance.new("UICorner", Frame).CornerRadius = UDim.new(0, 10)
+local fStroke = Instance.new("UIStroke", Frame)
+fStroke.Color = Color3.fromRGB(40, 40, 45)
+fStroke.Thickness = 1
+
+local Title = Instance.new("TextLabel", Frame)
+Title.Size = UDim2.new(1, 0, 0, 32)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.GothamBlack
+Title.Text = "BAT AIMBOT"
+Title.TextColor3 = Color3.fromRGB(255, 255, 255)
+Title.TextSize = 13
+
+-- Bat Counter Display (REAL TIME, FAST)
+local BatCounterFrame = Instance.new("Frame", Frame)
+BatCounterFrame.Size = UDim2.new(1, -16, 0, 30)
+BatCounterFrame.Position = UDim2.new(0, 8, 0, 36)
+BatCounterFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+BatCounterFrame.BorderSizePixel = 0
+Instance.new("UICorner", BatCounterFrame).CornerRadius = UDim.new(0, 8)
+
+local BatLabel = Instance.new("TextLabel", BatCounterFrame)
+BatLabel.Size = UDim2.new(0.5, -5, 1, 0)
+BatLabel.Position = UDim2.new(0, 10, 0, 0)
+BatLabel.BackgroundTransparency = 1
+BatLabel.Font = Enum.Font.GothamBold
+BatLabel.Text = "BAT:"
+BatLabel.TextColor3 = Color3.fromRGB(180, 180, 180)
+BatLabel.TextSize = 12
+BatLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local BatValue = Instance.new("TextLabel", BatCounterFrame)
+BatValue.Size = UDim2.new(0.5, -5, 1, 0)
+BatValue.Position = UDim2.new(0.5, 0, 0, 0)
+BatValue.BackgroundTransparency = 1
+BatValue.Font = Enum.Font.GothamBold
+BatValue.Text = "None"
+BatValue.TextColor3 = Color3.fromRGB(255, 200, 100)
+BatValue.TextSize = 12
+BatValue.TextXAlignment = Enum.TextXAlignment.Right
+
+-- Fast bat counter updater (runs every frame visually)
+local function updateBatCounterVisual()
+    BatValue.Text = currentBatName
+    -- Color based on bat rarity
+    if currentBatName:find("Galaxy") or currentBatName:find("Dark Matter") then
+        BatValue.TextColor3 = Color3.fromRGB(255, 100, 255)
+    elseif currentBatName:find("Diamond") then
+        BatValue.TextColor3 = Color3.fromRGB(100, 200, 255)
+    elseif currentBatName:find("Gold") then
+        BatValue.TextColor3 = Color3.fromRGB(255, 215, 0)
+    elseif currentBatName:find("None") then
+        BatValue.TextColor3 = Color3.fromRGB(255, 80, 80)
+    else
+        BatValue.TextColor3 = Color3.fromRGB(255, 200, 100)
+    end
+end
+
+-- Single toggle row (Aimbot + Auto Swing combined)
+local function makeToggleRow(y, labelText, callback)
+    local row = Instance.new("Frame", Frame)
+    row.Size = UDim2.new(1, -16, 0, 36)
+    row.Position = UDim2.new(0, 8, 0, y)
+    row.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+    row.BorderSizePixel = 0
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size = UDim2.new(1, -60, 1, 0)
+    lbl.Position = UDim2.new(0, 10, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.Text = labelText
+    lbl.TextColor3 = Color3.fromRGB(220, 220, 220)
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+    local SwitchBg = Instance.new("Frame", row)
+    SwitchBg.Size = UDim2.new(0, 38, 0, 20)
+    SwitchBg.Position = UDim2.new(1, -46, 0.5, -10)
+    SwitchBg.BackgroundColor3 = Color3.fromRGB(45, 45, 50)
+    SwitchBg.BorderSizePixel = 0
+    Instance.new("UICorner", SwitchBg).CornerRadius = UDim.new(0, 10)
+
+    local Knob = Instance.new("Frame", SwitchBg)
+    Knob.Size = UDim2.new(0, 16, 0, 16)
+    Knob.Position = UDim2.new(0, 2, 0.5, -8)
+    Knob.BackgroundColor3 = Color3.fromRGB(150, 150, 155)
+    Knob.BorderSizePixel = 0
+    Instance.new("UICorner", Knob).CornerRadius = UDim.new(0, 8)
+
+    local btn = Instance.new("TextButton", row)
+    btn.Size = UDim2.new(1, 0, 1, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = ""
+
+    local active = false
+    local function setToggle(s)
+        active = s
+        TS:Create(SwitchBg, TweenInfo.new(0.15), {
+            BackgroundColor3 = s and Color3.fromRGB(80,80,90) or Color3.fromRGB(45,45,50)
+        }):Play()
+        TS:Create(Knob, TweenInfo.new(0.15), {
+            Position = s and UDim2.new(1,-18,0.5,-8) or UDim2.new(0,2,0.5,-8),
+            BackgroundColor3 = s and Color3.fromRGB(255,255,255) or Color3.fromRGB(150,150,155)
+        }):Play()
+        if callback then callback(s) end
+    end
+
+    btn.MouseButton1Click:Connect(function()
+        setToggle(not active)
+    end)
+
+    return setToggle
+end
+
+-- Create the main toggle (enables BOTH aimbot AND auto swing)
+makeToggleRow(76, "BAT AIMBOT + AUTO SWING", function(s)
+    aimbotEnabled = s
+    if s then 
+        startAimbot() 
+    else 
+        stopAimbot() 
+    end
+end)
+
+-- Drag functionality
+local dragging, dragStart, startPos
+Frame.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = Frame.Position
+    end
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        Frame.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
+-- Update bat counter visually every frame (REALLY FAST)
+RunService.RenderStepped:Connect(function()
+    if BatValue then
+        updateBatCounterVisual()
+    end
+end)
+
+print("[Bat Aimbot] Loaded! - Auto swing is now ALWAYS enabled with aimbot")
+print("[Bat Aimbot] Bat counter updates every frame for real-time detection")
